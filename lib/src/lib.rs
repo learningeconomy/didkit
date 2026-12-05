@@ -2,6 +2,8 @@
 pub mod c;
 mod did_methods;
 pub mod error;
+#[cfg(feature = "jwe")]
+pub mod jwe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod jni;
 #[cfg(not(target_arch = "wasm32"))]
