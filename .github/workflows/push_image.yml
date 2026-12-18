@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 env:
-  SSI_REF: 9e2783f9f759fc92617f6c27b1c77ec0599cf9a0
+  SSI_REF: e326b6cba6e63525a9d4863292debd35095890ea
 
 jobs:
   build-and-push:
