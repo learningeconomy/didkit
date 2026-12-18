@@ -1,7 +1,6 @@
 use std::convert::{TryFrom, TryInto};
 
 use base64_21::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use byteorder::{BigEndian, WriteBytesExt};
 use chacha20poly1305::{
     aead::{Aead, Payload},
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -20,7 +19,7 @@ use x_wing::{
     ENCAPSULATION_KEY_SIZE as XWING_ENCAPSULATION_KEY_SIZE,
     ENCAPSULATION_RANDOMNESS_SIZE as XWING_ENCAPSULATION_RANDOMNESS_SIZE,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     error::Error,
@@ -86,11 +85,34 @@ pub struct RecipientHeader {
     /// (carrying the X25519 `ct_X` suffix of `ek`) on `LC-XWING-XC20PKW` recipients so deployed
     /// parsers with a required `epk` field can still deserialize mixed-recipient JWEs and skip to
     /// their own recipient entry. Ignored on decrypt for `LC-XWING-XC20PKW`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Lenient on input: a structurally invalid epk (for example an empty object) parses as
+    /// None instead of failing the whole JWE, so one bad compatibility field cannot block
+    /// decryption through another recipient. Legacy entries without a usable epk are skipped.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_epk",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub epk: Option<EphemeralPublicKey>,
+    /// Legacy ECDH-ES PartyUInfo / PartyVInfo (RFC 7518 section 4.6), base64url.
+    /// Honored for ECDH-ES+XC20PKW; must be absent or empty for LC-XWING-XC20PKW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apv: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ek: Option<String>,
+    /// Optional on input (RFC 7516 section 4.1.6); the decryptor never uses it.
+    #[serde(default)]
     pub kid: String,
+}
+
+fn deserialize_lenient_epk<'de, D>(deserializer: D) -> Result<Option<EphemeralPublicKey>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<EphemeralPublicKey>(v).ok()))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -108,6 +130,14 @@ pub struct JWE {
     pub ciphertext: String,
     pub tag: String,
     pub recipients: Vec<RecipientInfo>,
+    /// External AAD (RFC 7516). LearnCard's profile never produces it and this implementation
+    /// does not authenticate it, so decryption rejects any JWE that carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aad: Option<String>,
+    /// Shared unprotected header. Parsed only so decryption can reject header parameters that
+    /// conflict with the protected header or the per-recipient headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unprotected: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -278,6 +308,20 @@ impl JWE {
                 continue;
             };
 
+            // A resolver response must describe the DID that was asked for (did:web resolution
+            // step 7). Compare without any fragment on the request.
+            let requested_did = recipient_did
+                .split('#')
+                .next()
+                .unwrap_or(recipient_did.as_str());
+            if doc.id.trim_end_matches('/') != requested_did.trim_end_matches('/') {
+                if exact {
+                    return Err(Error::UnableToGetVerificationMethod);
+                }
+
+                continue;
+            }
+
             let doc_keys = select_keys_from_document(&doc);
 
             if doc_keys.is_empty() {
@@ -330,14 +374,60 @@ impl JWE {
     ///   using an Ed25519 JWK (SHA-512 + clamp) or an X25519 JWK, rejecting non-contributory
     ///   shares.
     pub fn decrypt(&self, jwks: &[JWK]) -> Result<Vec<u8>, JweDecryptError> {
+        if self.aad.is_some() {
+            return Err(JweDecryptError::Malformed("external aad is not supported"));
+        }
+
         let protected_bytes = URL_SAFE_NO_PAD
             .decode(&self.protected_header)
             .map_err(|_| JweDecryptError::Malformed("invalid protected header base64url"))?;
-        let protected: ProtectedHeader = serde_json::from_slice(&protected_bytes)
-            .map_err(|_| JweDecryptError::Malformed("invalid protected header JSON"))?;
+        // Parse as a JSON object (not a struct) so arrays are rejected and every header
+        // parameter is visible for validation.
+        let protected: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&protected_bytes).map_err(|_| {
+                JweDecryptError::Malformed("protected header must be a JSON object")
+            })?;
 
-        if protected.enc != JWE_CONTENT_ENC {
+        if protected.get("enc").and_then(|v| v.as_str()) != Some(JWE_CONTENT_ENC) {
             return Err(JweDecryptError::Malformed("unsupported content enc"));
+        }
+
+        // RFC 7516 section 4.1.13: unknown critical extensions must be rejected.
+        if protected.contains_key("crit") {
+            return Err(JweDecryptError::Malformed(
+                "unsupported critical header parameter",
+            ));
+        }
+
+        if protected.contains_key("zip") {
+            return Err(JweDecryptError::Malformed("compression is not supported"));
+        }
+
+        // Key management is per recipient in this profile; a top-level alg would conflict.
+        if protected.contains_key("alg") {
+            return Err(JweDecryptError::Malformed(
+                "alg is not allowed in the protected header",
+            ));
+        }
+
+        if let Some(unprotected) = self.unprotected.as_ref() {
+            let unprotected = unprotected.as_object().ok_or(JweDecryptError::Malformed(
+                "unprotected header must be a JSON object",
+            ))?;
+
+            // RFC 7516 section 5.2: header parameter names must not appear more than once
+            // across the protected, shared unprotected, and per-recipient headers.
+            if unprotected.keys().any(|k| protected.contains_key(k)) {
+                return Err(JweDecryptError::Malformed(
+                    "duplicate header parameter in unprotected header",
+                ));
+            }
+
+            if unprotected.contains_key("crit") || unprotected.contains_key("enc") {
+                return Err(JweDecryptError::Malformed(
+                    "unsupported unprotected header parameter",
+                ));
+            }
         }
 
         let content_iv_bytes = URL_SAFE_NO_PAD
@@ -416,6 +506,10 @@ fn resolve_explicit_keys(
         if let Some(ek) = extract_xwing_public_key_from_jwk(&entry.jwk) {
             resolved.push(ResolvedRecipientKey::XWing(ek, kid));
         } else if let Some(pk) = extract_x25519_public_key_from_jwk(&entry.jwk) {
+            if !is_contributory_x25519_public(&pk) {
+                return Err(Error::JWK(crate::ssi::jwk::Error::KeyTypeNotImplemented));
+            }
+
             resolved.push(ResolvedRecipientKey::X25519(pk, kid));
         } else {
             return Err(Error::JWK(crate::ssi::jwk::Error::KeyTypeNotImplemented));
@@ -432,6 +526,7 @@ fn select_keys_from_document(doc: &Document) -> Vec<ResolvedRecipientKey> {
 
     let mut xwing_keys: Vec<ResolvedRecipientKey> = Vec::new();
     let mut x25519_keys: Vec<ResolvedRecipientKey> = Vec::new();
+    let mut invalid_xwing_advertised = false;
 
     for key_agreement in key_agreements {
         let Some((vm, kid)) = resolve_verification_method(doc, key_agreement) else {
@@ -440,6 +535,10 @@ fn select_keys_from_document(doc: &Document) -> Vec<ResolvedRecipientKey> {
 
         if let Some(ek) = extract_xwing_public_key(vm) {
             xwing_keys.push(ResolvedRecipientKey::XWing(ek, kid));
+        } else if advertises_xwing_key(vm) {
+            // The document advertises a post-quantum key that failed validation. Do not
+            // silently downgrade this recipient to classical X25519.
+            invalid_xwing_advertised = true;
         } else if let Some(pk) = extract_x25519_public_key(vm) {
             x25519_keys.push(ResolvedRecipientKey::X25519(pk, kid));
         }
@@ -447,9 +546,20 @@ fn select_keys_from_document(doc: &Document) -> Vec<ResolvedRecipientKey> {
 
     if !xwing_keys.is_empty() {
         xwing_keys
+    } else if invalid_xwing_advertised {
+        Vec::new()
     } else {
         x25519_keys
     }
+}
+
+/// True when a verification method claims to carry an LC-X-Wing key, whether or not that key
+/// material is valid.
+fn advertises_xwing_key(vm: &VerificationMethodMap) -> bool {
+    vm.type_ == XWING_VM_TYPE
+        || vm.public_key_jwk.as_ref().is_some_and(
+            |jwk| matches!(&jwk.params, Params::OKP(okp) if okp.curve == XWING_JWK_CRV),
+        )
 }
 
 fn encrypt_to_resolved_keys(
@@ -521,6 +631,8 @@ fn encrypt_to_resolved_keys(
         ciphertext: URL_SAFE_NO_PAD.encode(encrypted),
         tag: URL_SAFE_NO_PAD.encode(tag),
         recipients: recipient_infos,
+        aad: None,
+        unprotected: None,
     })
 }
 
@@ -536,7 +648,7 @@ fn wrap_cek_xwing(
     let (ct, mut shared_secret) = ek.encapsulate_deterministic(&encap_rand.into());
     encap_rand.zeroize();
 
-    let mut kek = concat_kdf(shared_secret.as_slice(), 256, XWING_JWE_ALG, None);
+    let mut kek = concat_kdf(shared_secret.as_slice(), XWING_JWE_ALG, &[], &[]);
     shared_secret.zeroize();
 
     let wrapped = wrap_cek_with_kek(rng, cek, &kek);
@@ -562,6 +674,8 @@ fn wrap_cek_xwing(
             epk: Some(compat_epk),
             ek: Some(URL_SAFE_NO_PAD.encode(ct_bytes)),
             kid,
+            apu: None,
+            apv: None,
         },
     })
 }
@@ -580,7 +694,7 @@ fn wrap_cek_x25519(
         return Ok(None);
     }
 
-    let mut kek = concat_kdf(shared_secret.as_bytes(), 256, LEGACY_X25519_JWE_ALG, None);
+    let mut kek = concat_kdf(shared_secret.as_bytes(), LEGACY_X25519_JWE_ALG, &[], &[]);
     let wrapped = wrap_cek_with_kek(rng, cek, &kek);
     kek.zeroize();
 
@@ -599,6 +713,8 @@ fn wrap_cek_x25519(
             }),
             ek: None,
             kid,
+            apu: None,
+            apv: None,
         },
     }))
 }
@@ -635,7 +751,22 @@ fn unwrap_cek_for_recipient(jwk: &JWK, recipient: &RecipientInfo) -> Option<Vec<
 
             let dk = jwk_to_xwing_decapsulation_key(jwk)?;
             let mut shared_secret = dk.try_decapsulate(&ct).ok()?;
-            let kek = concat_kdf(shared_secret.as_slice(), 256, XWING_JWE_ALG, None);
+            // The private X-Wing profile fixes party info to empty; refuse entries that claim otherwise.
+            if recipient
+                .header
+                .apu
+                .as_deref()
+                .is_some_and(|v| !v.is_empty())
+                || recipient
+                    .header
+                    .apv
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty())
+            {
+                return None;
+            }
+
+            let kek = concat_kdf(shared_secret.as_slice(), XWING_JWE_ALG, &[], &[]);
             shared_secret.zeroize();
 
             kek
@@ -662,7 +793,10 @@ fn unwrap_cek_for_recipient(jwk: &JWK, recipient: &RecipientInfo) -> Option<Vec<
                 return None;
             }
 
-            concat_kdf(shared_secret.as_bytes(), 256, LEGACY_X25519_JWE_ALG, None)
+            let apu = decode_party_info(recipient.header.apu.as_deref())?;
+            let apv = decode_party_info(recipient.header.apv.as_deref())?;
+
+            concat_kdf(shared_secret.as_bytes(), LEGACY_X25519_JWE_ALG, &apu, &apv)
         }
         _ => return None,
     };
@@ -707,7 +841,9 @@ fn unwrap_cek_for_recipient(jwk: &JWK, recipient: &RecipientInfo) -> Option<Vec<
     };
 
     let nonce = XNonce::from(recipient_iv);
-    let cek = cipher.decrypt(&nonce, encrypted_key_with_tag.as_slice()).ok();
+    let cek = cipher
+        .decrypt(&nonce, encrypted_key_with_tag.as_slice())
+        .ok();
     kek.zeroize();
 
     cek
@@ -815,10 +951,35 @@ fn extract_xwing_public_key_from_jwk(jwk: &JWK) -> Option<EncapsulationKey> {
                 return None;
             }
 
-            EncapsulationKey::try_from(okp.public_key.0.as_slice()).ok()
+            let ek = EncapsulationKey::try_from(okp.public_key.0.as_slice()).ok()?;
+
+            if !xwing_public_key_is_contributory(&ek) {
+                return None;
+            }
+
+            Some(ek)
         }
         _ => None,
     }
+}
+
+/// Returns false when the X25519 component (last 32 bytes) of an X-Wing encapsulation key is a
+/// low-order point, which would make the classical shared secret all-zero for every sender.
+/// Mirrors the non-contributory rejection already applied on decapsulation.
+fn xwing_public_key_is_contributory(ek: &EncapsulationKey) -> bool {
+    let bytes = ek.to_bytes();
+    let Ok(pk_x) = <[u8; 32]>::try_from(&bytes[bytes.len() - 32..]) else {
+        return false;
+    };
+
+    is_contributory_x25519_public(&X25519Public::from(pk_x))
+}
+
+/// Checks contributory behavior by Diffie-Hellman with a fixed non-zero scalar; for a
+/// low-order public key the result is the all-zero shared secret regardless of the scalar.
+fn is_contributory_x25519_public(public: &X25519Public) -> bool {
+    let probe = StaticSecret::from([0x42u8; 32]);
+    probe.diffie_hellman(public).was_contributory()
 }
 
 fn extract_x25519_public_key_from_jwk(jwk: &JWK) -> Option<X25519Public> {
@@ -873,25 +1034,33 @@ fn decode_x25519_multibase(mb: &str) -> Option<Vec<u8>> {
     None
 }
 
-fn concat_kdf(secret: &[u8], key_len: u32, alg: &str, consumer_info: Option<&[u8]>) -> Vec<u8> {
-    assert_eq!(key_len, 256, "Unsupported key length: {}", key_len);
-
-    fn length_and_input(input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + input.len());
-        out.write_u32::<BigEndian>(input.len() as u32).unwrap();
-        out.extend_from_slice(input);
-        out
+/// NIST SP 800-56A Concat KDF with SHA-256 and 256-bit output, as used by JOSE ECDH-ES
+/// (RFC 7518 section 4.6.2): SHA-256(counter || Z || len(alg) || alg || len(apu) || apu ||
+/// len(apv) || apv || keydatalen). Fields are streamed into the hasher so the shared secret is
+/// not copied into a heap buffer.
+fn concat_kdf(secret: &[u8], alg: &str, apu: &[u8], apv: &[u8]) -> Zeroizing<Vec<u8>> {
+    fn update_length_prefixed(hasher: &mut Sha256, input: &[u8]) {
+        hasher.update((input.len() as u32).to_be_bytes());
+        hasher.update(input);
     }
 
-    let mut input = Vec::with_capacity(4 + secret.len() + 4 + alg.len() + 4 + 4 + 4);
-    input.write_u32::<BigEndian>(1).unwrap();
-    input.extend_from_slice(secret);
-    input.extend(length_and_input(alg.as_bytes()));
-    input.extend(length_and_input(&[]));
-    input.extend(length_and_input(consumer_info.unwrap_or(&[])));
-    input.write_u32::<BigEndian>(key_len).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(1u32.to_be_bytes());
+    hasher.update(secret);
+    update_length_prefixed(&mut hasher, alg.as_bytes());
+    update_length_prefixed(&mut hasher, apu);
+    update_length_prefixed(&mut hasher, apv);
+    hasher.update(256u32.to_be_bytes());
 
-    Sha256::digest(&input).to_vec()
+    Zeroizing::new(hasher.finalize().to_vec())
+}
+
+/// Decodes an optional base64url party-info parameter. Returns None if it is not valid base64url.
+fn decode_party_info(value: Option<&str>) -> Option<Vec<u8>> {
+    match value {
+        None => Some(Vec::new()),
+        Some(v) => URL_SAFE_NO_PAD.decode(v).ok(),
+    }
 }
 
 #[cfg(test)]
@@ -991,7 +1160,7 @@ mod tests {
                 let ephemeral_public =
                     X25519Public::from(<[u8; 32]>::try_from(epk_bytes.as_slice()).ok()?);
                 let shared_secret = x25519_key.diffie_hellman(&ephemeral_public);
-                let kek = concat_kdf(shared_secret.as_bytes(), 256, LEGACY_X25519_JWE_ALG, None);
+                let kek = concat_kdf(shared_secret.as_bytes(), LEGACY_X25519_JWE_ALG, &[], &[]);
                 let cipher = XChaCha20Poly1305::new_from_slice(&kek).ok()?;
 
                 let recipient_iv = URL_SAFE_NO_PAD.decode(&recipient.header.iv).ok()?;
@@ -1064,7 +1233,10 @@ mod tests {
             let ek = dk.encapsulation_key();
             let pk_bytes = ek.to_bytes();
             assert_eq!(pk_bytes.len(), XWING_ENCAPSULATION_KEY_SIZE);
-            assert_eq!(hex_encode(&Sha256::digest(pk_bytes.as_slice())), pk_sha256_hex);
+            assert_eq!(
+                hex_encode(&Sha256::digest(pk_bytes.as_slice())),
+                pk_sha256_hex
+            );
 
             let (ct, ss_enc) = ek.encapsulate_deterministic(&eseed.into());
             assert_eq!(ct.len(), XWING_CIPHERTEXT_SIZE);
@@ -1078,7 +1250,9 @@ mod tests {
 
     #[test]
     fn exact_mode_rejects_non_contributory_x25519_key() {
-        let valid_xwing = derive_xwing_jwk_from_seed(&[0x11u8; 32]).unwrap().to_public();
+        let valid_xwing = derive_xwing_jwk_from_seed(&[0x11u8; 32])
+            .unwrap()
+            .to_public();
         let low_order_x25519 = JWK::from(Params::OKP(OctetParams {
             curve: "X25519".to_string(),
             public_key: Base64urlUInt(vec![0u8; 32]),
@@ -1168,7 +1342,10 @@ mod tests {
         assert!(header.ek.is_some());
         assert!(header.epk.is_some());
         assert_eq!(
-            URL_SAFE_NO_PAD.decode(&header.epk.as_ref().unwrap().x).unwrap().len(),
+            URL_SAFE_NO_PAD
+                .decode(&header.epk.as_ref().unwrap().x)
+                .unwrap()
+                .len(),
             32
         );
         assert!(header
@@ -1414,7 +1591,10 @@ mod tests {
         // 4. Compatibility epk tampered/removed on X-Wing is ignored (ek drives decapsulation)
         let mut no_epk = jwe.clone();
         no_epk.recipients[0].header.epk = None;
-        assert_eq!(no_epk.decrypt(&[ed_jwk.clone()]).unwrap(), b"integrity check");
+        assert_eq!(
+            no_epk.decrypt(&[ed_jwk.clone()]).unwrap(),
+            b"integrity check"
+        );
 
         // 5. Tamper ciphertext or tag after valid CEK unwrap -> ContentAuthFailed (hard error!)
         let mut bad_ct = jwe.clone();
@@ -1478,7 +1658,7 @@ mod tests {
 
         let known_secret = StaticSecret::from([0u8; 32]);
         let shared = known_secret.diffie_hellman(&X25519Public::from(receiver_public.to_bytes()));
-        let wrapping_key = concat_kdf(shared.as_bytes(), 256, LEGACY_X25519_JWE_ALG, None);
+        let wrapping_key = concat_kdf(shared.as_bytes(), LEGACY_X25519_JWE_ALG, &[], &[]);
         let attacker_cipher = XChaCha20Poly1305::new_from_slice(&wrapping_key).unwrap();
         let mut ephemeral_keys = std::collections::HashSet::new();
 
@@ -1536,5 +1716,207 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    fn review_xwing_recipient(seed: u8) -> (JWK, RecipientKey) {
+        let private = derive_xwing_jwk_from_seed(&[seed; 32]).unwrap();
+        let public = RecipientKey {
+            jwk: private.to_public(),
+            kid: None,
+        };
+        (private, public)
+    }
+
+    fn review_legacy_jwe_for(ed_jwk: &JWK, content: &[u8]) -> JWE {
+        let secret = jwk_to_x25519_secret(ed_jwk).unwrap();
+        let public = X25519Public::from(&secret);
+        let jwk = JWK::from(Params::OKP(OctetParams {
+            curve: "X25519".to_string(),
+            public_key: Base64urlUInt(public.as_bytes().to_vec()),
+            private_key: None,
+        }));
+        JWE::encrypt_to_keys(
+            content,
+            &[RecipientKey {
+                jwk,
+                kid: Some("legacy".to_string()),
+            }],
+        )
+        .unwrap()
+    }
+
+    fn review_with_protected(jwe: &JWE, header_json: &str) -> JWE {
+        let mut v = serde_json::to_value(jwe).unwrap();
+        v["protected"] = serde_json::Value::String(URL_SAFE_NO_PAD.encode(header_json.as_bytes()));
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn review_rejects_external_aad() {
+        let (private, public) = review_xwing_recipient(0x31);
+        let jwe = JWE::encrypt_to_keys(b"aad", &[public]).unwrap();
+        assert_eq!(jwe.decrypt(&[private.clone()]).unwrap(), b"aad");
+
+        let mut v = serde_json::to_value(&jwe).unwrap();
+        v["aad"] = serde_json::Value::String(URL_SAFE_NO_PAD.encode(b"context"));
+        let with_aad: JWE = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            with_aad.decrypt(&[private]),
+            Err(JweDecryptError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn review_rejects_crit_conflicting_and_non_object_protected_headers() {
+        let (private, public) = review_xwing_recipient(0x32);
+        let jwe = JWE::encrypt_to_keys(b"hdr", &[public]).unwrap();
+
+        for header in [
+            r#"{"enc":"XC20P","crit":["custom"],"custom":true}"#,
+            r#"{"enc":"XC20P","alg":"dir"}"#,
+            r#"{"enc":"XC20P","zip":"DEF"}"#,
+            r#"["XC20P"]"#,
+        ] {
+            let modified = review_with_protected(&jwe, header);
+            assert!(
+                matches!(
+                    modified.decrypt(&[private.clone()]),
+                    Err(JweDecryptError::Malformed(_))
+                ),
+                "header should be rejected: {}",
+                header
+            );
+        }
+
+        let mut v = serde_json::to_value(&jwe).unwrap();
+        v["unprotected"] = serde_json::json!({"enc": "A128GCM"});
+        let conflicting: JWE = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            conflicting.decrypt(&[private.clone()]),
+            Err(JweDecryptError::Malformed(_))
+        ));
+
+        // Unrelated unprotected parameters stay accepted.
+        let mut v = serde_json::to_value(&jwe).unwrap();
+        v["unprotected"] = serde_json::json!({"note": "x"});
+        let benign: JWE = serde_json::from_value(v).unwrap();
+        assert_eq!(benign.decrypt(&[private]).unwrap(), b"hdr");
+    }
+
+    #[test]
+    fn review_rejects_low_order_xwing_public_key_component() {
+        let (_, public) = review_xwing_recipient(0x33);
+        let mut jwk = public.jwk.clone();
+        match &mut jwk.params {
+            Params::OKP(okp) => {
+                let len = okp.public_key.0.len();
+                assert_eq!(len, XWING_ENCAPSULATION_KEY_SIZE);
+                for b in &mut okp.public_key.0[len - 32..] {
+                    *b = 0;
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(JWE::encrypt_to_keys(b"low order", &[RecipientKey { jwk, kid: None }]).is_err());
+    }
+
+    #[test]
+    fn review_malformed_advertised_xwing_key_does_not_downgrade() {
+        let did = "did:web:example.com";
+        let ed = JWK::generate_ed25519_from_bytes(&[0x44u8; 32]).unwrap();
+        let mut bad_xwing = derive_xwing_jwk_from_seed(&[0x44u8; 32])
+            .unwrap()
+            .to_public();
+        match &mut bad_xwing.params {
+            Params::OKP(okp) => {
+                okp.public_key.0.pop();
+            }
+            _ => unreachable!(),
+        }
+
+        let doc = make_did_doc_with_keys(
+            did,
+            vec![
+                VerificationMethod::Map(xwing_vm(did, "xwing-1", &bad_xwing)),
+                VerificationMethod::Map(x25519_vm_from_ed25519(did, "x25519-1", &ed)),
+            ],
+            None,
+        );
+
+        for exact in [false, true] {
+            assert!(JWE::encrypt_to_documents(b"no downgrade", &[doc.clone()], exact).is_err());
+        }
+
+        // A legacy-only document still encrypts to X25519.
+        let legacy_doc = make_did_doc_with_keys(
+            did,
+            vec![VerificationMethod::Map(x25519_vm_from_ed25519(
+                did, "x25519-1", &ed,
+            ))],
+            None,
+        );
+        let jwe = JWE::encrypt_to_documents(b"legacy", &[legacy_doc], true).unwrap();
+        assert_eq!(jwe.recipients[0].header.alg, LEGACY_X25519_JWE_ALG);
+        assert_eq!(jwe.decrypt(&[ed]).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn review_legacy_party_info_is_honored_and_xwing_party_info_rejected() {
+        let ed = JWK::generate_ed25519_from_bytes(&[0x55u8; 32]).unwrap();
+        let jwe = review_legacy_jwe_for(&ed, b"party");
+        assert_eq!(jwe.recipients[0].header.alg, LEGACY_X25519_JWE_ALG);
+        assert_eq!(jwe.decrypt(&[ed.clone()]).unwrap(), b"party");
+
+        // apu changes the legacy KEK, so the wrap no longer unwraps.
+        let mut with_apu = jwe.clone();
+        with_apu.recipients[0].header.apu = Some(URL_SAFE_NO_PAD.encode(b"party-u"));
+        assert_eq!(
+            with_apu.decrypt(&[ed]),
+            Err(JweDecryptError::NoMatchingRecipient)
+        );
+
+        let (private, public) = review_xwing_recipient(0x56);
+        let xjwe = JWE::encrypt_to_keys(b"party", &[public]).unwrap();
+        let mut x_with_apv = xjwe.clone();
+        x_with_apv.recipients[0].header.apv = Some(URL_SAFE_NO_PAD.encode(b"party-v"));
+        assert_eq!(
+            x_with_apv.decrypt(&[private.clone()]),
+            Err(JweDecryptError::NoMatchingRecipient)
+        );
+        assert_eq!(xjwe.decrypt(&[private]).unwrap(), b"party");
+    }
+
+    #[test]
+    fn review_missing_kid_and_malformed_compat_epk_still_decrypt() {
+        let (private, public) = review_xwing_recipient(0x66);
+        let jwe = JWE::encrypt_to_keys(b"lenient", &[public]).unwrap();
+
+        let mut v = serde_json::to_value(&jwe).unwrap();
+        v["recipients"][0]["header"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kid");
+        v["recipients"][0]["header"]["epk"] = serde_json::json!({});
+        let parsed: JWE = serde_json::from_value(v).unwrap();
+        assert!(parsed.recipients[0].header.epk.is_none());
+        assert_eq!(parsed.decrypt(&[private]).unwrap(), b"lenient");
+    }
+
+    #[tokio::test]
+    async fn review_non_contributory_explicit_x25519_key_fails_in_non_exact_mode() {
+        let (_, public) = review_xwing_recipient(0x77);
+        let low_order = RecipientKey {
+            jwk: JWK::from(Params::OKP(OctetParams {
+                curve: "X25519".to_string(),
+                public_key: Base64urlUInt(vec![0u8; 32]),
+                private_key: None,
+            })),
+            kid: None,
+        };
+
+        let result =
+            JWE::encrypt_to_keys_and_dids(b"strict", &[public, low_order], &[], false).await;
+        assert!(result.is_err());
     }
 }

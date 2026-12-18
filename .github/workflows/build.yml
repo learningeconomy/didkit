@@ -58,6 +58,9 @@ jobs:
     - name: Test WASM library (JWE, did:key)
       run: cargo test --locked -p didkit-wasm --lib
 
+    - name: Test JWE core (X-Wing, legacy X25519)
+      run: cargo test --locked -p didkit --features jwe --lib jwe::tests
+
     - name: Test CLI
       run: cli/tests/example.sh
 

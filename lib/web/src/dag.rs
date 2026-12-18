@@ -1,11 +1,12 @@
 use anyhow::Result;
-use libipld::{cbor::DagCborCodec, codec::Codec, Ipld};
-use wasm_bindgen::prelude::*;
 use js_sys;
-use serde_wasm_bindgen::{from_value, Serializer};
+use libipld::{cbor::DagCborCodec, codec::Codec, Ipld};
 use serde::Serialize;
+use serde_wasm_bindgen::{from_value, Serializer};
+use std::convert::TryFrom;
 use std::io::Write;
 use unsigned_varint::encode as varint_encode;
+use wasm_bindgen::prelude::*;
 
 const ENC_BLOCK_SIZE: usize = 24;
 const IDENTITY_CODE: u64 = 0x00;
@@ -73,8 +74,14 @@ impl SimpleCid {
         // Read hash length
         let (hash_len, rest) = varint::u64(rest)?;
 
-        // Read digest
-        let digest = rest[..hash_len as usize].to_vec();
+        // Read digest. Bounds-check: the declared length comes from untrusted (though
+        // authenticated) plaintext, and anyone holding the recipient public key can encrypt it.
+        let hash_len =
+            usize::try_from(hash_len).map_err(|_| anyhow::anyhow!("Invalid multihash length"))?;
+        let digest = rest
+            .get(..hash_len)
+            .ok_or_else(|| anyhow::anyhow!("Invalid multihash length"))?
+            .to_vec();
 
         Ok(Self::new_v1(codec, digest))
     }
@@ -123,7 +130,7 @@ fn js_value_to_ipld(value: &JsValue) -> Result<Ipld> {
                     let obj = js_sys::Object::from(value.clone());
                     let keys = js_sys::Object::keys(&obj);
                     let mut ipld_map = std::collections::BTreeMap::new();
-                    
+
                     for i in 0..keys.length() {
                         let key = keys.get(i);
                         if let Some(key_str) = key.as_string() {
@@ -174,8 +181,9 @@ fn ipld_to_js_value(ipld: &Ipld) -> Result<JsValue> {
             for (key, value) in map {
                 let js_key = JsValue::from_str(key);
                 let js_value = ipld_to_js_value(value)?;
-                js_sys::Reflect::set(&js_obj, &js_key, &js_value)
-                    .map_err(|_| anyhow::anyhow!("Failed to set property '{}' on JS object", key))?;
+                js_sys::Reflect::set(&js_obj, &js_key, &js_value).map_err(|_| {
+                    anyhow::anyhow!("Failed to set property '{}' on JS object", key)
+                })?;
             }
             Ok(js_obj.into())
         }
@@ -192,7 +200,7 @@ fn decode_identity_cid(cid: &SimpleCid) -> Result<JsValue> {
     if cid.codec != DAG_CBOR_CODE {
         anyhow::bail!("CID codec must be dag-cbor");
     }
-    
+
     let ipld: Ipld = DagCborCodec.decode(&cid.digest)?;
     ipld_to_js_value(&ipld)
 }
@@ -207,4 +215,23 @@ pub async fn prepare_cleartext(cleartext: &JsValue, block_size: Option<usize>) -
 pub fn decode_cleartext(bytes: &[u8]) -> Result<JsValue> {
     let cid = SimpleCid::from_bytes(bytes)?;
     decode_identity_cid(&cid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_identity_cid_digest_is_an_error_not_a_panic() {
+        // CIDv1, DAG-CBOR codec, identity hash, declared digest length 5, but only 1 byte present.
+        let truncated = [0x01, 0x71, 0x00, 0x05, 0xaa];
+        assert!(SimpleCid::from_bytes(&truncated).is_err());
+        assert!(decode_cleartext(&truncated).is_err());
+
+        // Declared length that does not fit in usize on any target.
+        let huge = [
+            0x01, 0x71, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert!(SimpleCid::from_bytes(&huge).is_err());
+    }
 }
