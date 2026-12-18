@@ -9,6 +9,7 @@ use didkit::ResolutionResult;
 use iref::*;
 use js_sys::Promise;
 use jwe::JWE;
+#[cfg(any(feature = "delegate", feature = "zcap", feature = "invoke"))]
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -22,6 +23,10 @@ use didkit::get_verification_method;
 use didkit::ssi::did_resolve::{SeriesResolver, StaticDocumentResolver};
 use didkit::ssi::{self, ldp::ProofSuite};
 use didkit::DIDWeb;
+#[cfg(any(feature = "delegate", feature = "zcap", feature = "invoke"))]
+use didkit::Delegation;
+#[cfg(any(feature = "invoke", feature = "zcap"))]
+use didkit::Invocation;
 use didkit::LinkedDataProofOptions;
 use didkit::ProofPreparation;
 use didkit::Source;
@@ -29,8 +34,9 @@ use didkit::VerifiableCredential;
 use didkit::VerifiablePresentation;
 use didkit::DID_METHODS;
 use didkit::JWK;
-use didkit::{Delegation, Invocation};
-use didkit::{JWTOrLDPOptions, ProofFormat, URI};
+#[cfg(any(feature = "invoke", feature = "zcap"))]
+use didkit::URI;
+use didkit::{JWTOrLDPOptions, ProofFormat};
 
 pub static VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -834,6 +840,7 @@ pub fn delegateCapability(
     ))
 }
 
+#[cfg(any(feature = "delegate", feature = "zcap"))]
 async fn prepare_delegate_capability(
     capability: String,
     linked_data_proof_options: String,
@@ -876,6 +883,7 @@ pub fn prepareDelegateCapability(
     ))
 }
 
+#[cfg(any(feature = "delegate", feature = "zcap"))]
 async fn complete_delegate_capability(
     capability: String,
     preparation: String,
@@ -966,6 +974,7 @@ pub fn invokeCapability(
     ))
 }
 
+#[cfg(any(feature = "invoke", feature = "zcap"))]
 async fn prepare_invoke_capability(
     invocation: String,
     target_id: String,
@@ -1007,6 +1016,7 @@ pub fn prepareInvokeCapability(
     ))
 }
 
+#[cfg(any(feature = "invoke", feature = "zcap"))]
 async fn complete_invoke_capability(
     invocation: String,
     preparation: String,
@@ -1099,4 +1109,31 @@ async fn context_loader(url: String) -> Result<String, Error> {
 #[allow(non_snake_case)]
 pub fn contextLoader(url: String) -> Promise {
     map_async_jsvalue(context_loader(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    // LearnCard derives its secp256k1 key from seed bytes, then asks for a did:key.
+    #[cfg(feature = "generate")]
+    #[tokio::test]
+    async fn secp256k1_key_to_did_key_round_trips() {
+        let jwk = generate_secp256k1_key_from_bytes(&[7u8; 32]).unwrap();
+
+        let did = key_to_did("key".to_string(), jwk.clone()).unwrap();
+        assert!(did.starts_with("did:key:zQ3s"), "unexpected did: {}", did);
+
+        let doc: Value =
+            serde_json::from_str(&resolve_did(did.clone(), "{}".to_string()).await.unwrap())
+                .unwrap();
+        assert_eq!(doc["id"], did.as_str());
+
+        let key: Value = serde_json::from_str(&jwk).unwrap();
+        let resolved_key = &doc["verificationMethod"][0]["publicKeyJwk"];
+        assert_eq!(resolved_key["crv"], "secp256k1");
+        assert_eq!(resolved_key["x"], key["x"]);
+        assert_eq!(resolved_key["y"], key["y"]);
+    }
 }
