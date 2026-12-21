@@ -110,6 +110,11 @@ jobs:
     - name: Test C FFI
       run: make -C lib ../target/test/c.stamp
 
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: 22
+
     - name: Test WASM package
       env:
         RUSTFLAGS: '-Dwarnings --cfg getrandom_backend="wasm_js"'

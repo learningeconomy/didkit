@@ -282,6 +282,31 @@ pub fn createJweForKeys(
     ))
 }
 
+/// Rejection value shared by the `decryptJwe` and `decryptDagJwe` promises.
+///
+/// Returns a JavaScript `Error` with `name` = `JweDecryptError`, `message` equal to the string
+/// earlier builds rejected with (so callers that match on the message keep working), and a stable
+/// `code`: `JWE_MALFORMED`, `JWE_NO_MATCHING_RECIPIENT`, or `JWE_CONTENT_AUTH_FAILED`. `code`
+/// matches the prefix of the `didkit::jwe::JweDecryptError` message. Input that fails before
+/// decryption (a JWE or JWK that is not valid JSON, or a non-UTF-8 `decryptJwe` cleartext) is
+/// reported as `JWE_MALFORMED`.
+fn jwe_decrypt_rejection(err: Error) -> JsValue {
+    let code = match &err {
+        Error::JweDecrypt(JweDecryptError::NoMatchingRecipient) => "JWE_NO_MATCHING_RECIPIENT",
+        Error::JweDecrypt(JweDecryptError::ContentAuthFailed) => "JWE_CONTENT_AUTH_FAILED",
+        _ => "JWE_MALFORMED",
+    };
+    let rejection = js_sys::Error::new(&err.to_string());
+    rejection.set_name("JweDecryptError");
+    // `code` is a fresh own data property on a new object, so this cannot fail.
+    let _ = js_sys::Reflect::set(
+        &rejection,
+        &JsValue::from_str("code"),
+        &JsValue::from_str(code),
+    );
+    rejection.into()
+}
+
 async fn decrypt_jwe(jwe: String, jwks: Vec<String>) -> Result<String, Error> {
     let jwe: JWE = serde_json::from_str(&jwe)?;
     let jwks: Vec<JWK> = jwks
@@ -298,7 +323,12 @@ async fn decrypt_jwe(jwe: String, jwks: Vec<String>) -> Result<String, Error> {
 #[wasm_bindgen]
 #[allow(non_snake_case)]
 pub fn decryptJwe(jwe: String, jwks: Vec<String>) -> Promise {
-    map_async_jsvalue(decrypt_jwe(jwe, jwks))
+    future_to_promise(async {
+        match decrypt_jwe(jwe, jwks).await {
+            Ok(text) => Ok(text.into()),
+            Err(err) => Err(jwe_decrypt_rejection(err)),
+        }
+    })
 }
 
 async fn create_dag_jwe(cleartext: JsValue, recipients: Vec<String>) -> Result<String, Error> {
@@ -391,7 +421,7 @@ pub fn decryptDagJwe(jwe: String, jwks: Vec<String>) -> Promise {
     future_to_promise(async {
         match decrypt_dag_jwe(jwe, jwks).await {
             Ok(value) => Ok(value),
-            Err(err) => Err(err.to_string().into()),
+            Err(err) => Err(jwe_decrypt_rejection(err)),
         }
     })
 }
