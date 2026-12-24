@@ -148,9 +148,7 @@ install-wasm-pack:
 
 $(TARGET)/test/wasm.stamp: $(WEB_SRC) | $(TARGET)/test
 	cd web && wasm-pack build --target web --out-dir pkg/web
-	echo "No test was run"
-	# TODO write automated tests for at least Node.js, and maybe for the bundled output format.
-	# The existing web app installation didn't really make sense as the (dependency) installation has changed.
+	cd web && node test/jwe-rejection.test.mjs pkg/web
 	touch $@
 
 ## Cleanup

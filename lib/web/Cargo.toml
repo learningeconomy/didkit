@@ -16,27 +16,15 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 chrono = { version = "0.4", features = ["wasmbind"] }
 iref = "^2.0.3"
-rand_chacha = "0.3"
-# jwe.rs needs StaticSecret. pgp (did:webkey) used to turn this feature on for us.
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-curve25519-dalek = "4.0"
-aes-gcm = "0.10"
-base64 = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 anyhow = "1.0"
-hkdf = "0.12"
-sha2 = "0.10"
-base64url = "0.1"
-bs58 = "0.5"
-chacha20poly1305 = "0.10"
-byteorder = "1.5.0"
-libipld = { version = "0.16", features = ["serde-codec"]}
+libipld = { version = "0.16", features = ["serde-codec"] }
 unsigned-varint = "0.7.0"
 
 [dependencies.didkit]
 path = "../"
 default-features = false
-features = ["ed25519", "rsa", "ripemd-160", "eip", "tezos", "secp256r1", "secp256k1"]
+features = ["ed25519", "rsa", "ripemd-160", "eip", "tezos", "secp256r1", "secp256k1", "jwe"]
 
 [dependencies.did-ethr]
 path = "../../../ssi/did-ethr"

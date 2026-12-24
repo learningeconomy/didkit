@@ -58,6 +58,9 @@ jobs:
     - name: Test WASM library (JWE, did:key)
       run: cargo test --locked -p didkit-wasm --lib
 
+    - name: Test JWE core (X-Wing, legacy X25519)
+      run: cargo test --locked -p didkit --features jwe --lib jwe::tests
+
     - name: Test CLI
       run: cli/tests/example.sh
 
@@ -106,6 +109,11 @@ jobs:
 
     - name: Test C FFI
       run: make -C lib ../target/test/c.stamp
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: 22
 
     - name: Test WASM package
       env:

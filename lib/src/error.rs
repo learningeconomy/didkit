@@ -33,6 +33,9 @@ pub enum Error {
     UnableToGetVerificationMethod,
     #[error("Unknown proof format: {0}")]
     UnknownProofFormat(String),
+    #[cfg(feature = "jwe")]
+    #[error(transparent)]
+    JweDecrypt(#[from] crate::jwe::JweDecryptError),
 
     #[doc(hidden)]
     #[error("")]

@@ -8,7 +8,7 @@ use dag::{decode_cleartext, prepare_cleartext};
 use didkit::ResolutionResult;
 use iref::*;
 use js_sys::Promise;
-use jwe::JWE;
+use jwe::{JweDecryptError, RecipientKey, JWE};
 #[cfg(any(feature = "delegate", feature = "zcap", feature = "invoke"))]
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -192,6 +192,35 @@ pub fn generateSecp256k1KeyFromBytes(bytes: &[u8]) -> Result<String, JsValue> {
     map_jsvalue(generate_secp256k1_key_from_bytes(bytes))
 }
 
+#[cfg(feature = "generate")]
+fn derive_xwing_key_from_bytes(bytes: &[u8]) -> Result<String, Error> {
+    let jwk = jwe::derive_xwing_jwk_from_seed(bytes)?;
+    let jwk_json = serde_json::to_string(&jwk)?;
+    Ok(jwk_json)
+}
+
+#[wasm_bindgen]
+#[allow(non_snake_case)]
+#[cfg(feature = "generate")]
+pub fn deriveXWingKeyFromBytes(bytes: &[u8]) -> Result<String, JsValue> {
+    map_jsvalue(derive_xwing_key_from_bytes(bytes))
+}
+
+#[cfg(feature = "generate")]
+fn derive_xwing_key_from_jwk(jwk_json: String) -> Result<String, Error> {
+    let jwk: JWK = serde_json::from_str(&jwk_json)?;
+    let derived = jwe::derive_xwing_jwk_from_jwk(&jwk)?;
+    let derived_json = serde_json::to_string(&derived)?;
+    Ok(derived_json)
+}
+
+#[wasm_bindgen]
+#[allow(non_snake_case)]
+#[cfg(feature = "generate")]
+pub fn deriveXWingKeyFromJwk(jwk_json: String) -> Result<String, JsValue> {
+    map_jsvalue(derive_xwing_key_from_jwk(jwk_json))
+}
+
 async fn create_jwe(cleartext: String, recipients: Vec<String>) -> Result<String, Error> {
     let jwe = JWE::encrypt(cleartext.as_bytes(), &recipients).await?;
     let jwe_json = serde_json::to_string(&jwe)?;
@@ -205,38 +234,108 @@ pub fn createJwe(cleartext: String, recipients: Vec<String>) -> Promise {
     map_async_jsvalue(create_jwe(cleartext, recipients))
 }
 
+async fn create_jwe_exact(cleartext: String, recipients: Vec<String>) -> Result<String, Error> {
+    let jwe = JWE::encrypt_exact(cleartext.as_bytes(), &recipients).await?;
+    let jwe_json = serde_json::to_string(&jwe)?;
+
+    Ok(jwe_json)
+}
+
+#[wasm_bindgen]
+#[allow(non_snake_case)]
+pub fn createJweExact(cleartext: String, recipients: Vec<String>) -> Promise {
+    map_async_jsvalue(create_jwe_exact(cleartext, recipients))
+}
+
+async fn create_jwe_for_keys(
+    cleartext: String,
+    recipient_keys_json: String,
+    recipient_dids: Vec<String>,
+    exact: bool,
+) -> Result<String, Error> {
+    let recipient_keys: Vec<RecipientKey> = serde_json::from_str(&recipient_keys_json)?;
+    let jwe = JWE::encrypt_to_keys_and_dids(
+        cleartext.as_bytes(),
+        &recipient_keys,
+        &recipient_dids,
+        exact,
+    )
+    .await?;
+    let jwe_json = serde_json::to_string(&jwe)?;
+
+    Ok(jwe_json)
+}
+
+#[wasm_bindgen]
+#[allow(non_snake_case)]
+pub fn createJweForKeys(
+    cleartext: String,
+    recipient_keys_json: String,
+    recipient_dids: Vec<String>,
+    exact: bool,
+) -> Promise {
+    map_async_jsvalue(create_jwe_for_keys(
+        cleartext,
+        recipient_keys_json,
+        recipient_dids,
+        exact,
+    ))
+}
+
+/// Rejection value shared by the `decryptJwe` and `decryptDagJwe` promises.
+///
+/// Returns a JavaScript `Error` with `name` = `JweDecryptError`, `message` equal to the string
+/// earlier builds rejected with (so callers that match on the message keep working), and a stable
+/// `code`: `JWE_MALFORMED`, `JWE_NO_MATCHING_RECIPIENT`, or `JWE_CONTENT_AUTH_FAILED`. `code`
+/// matches the prefix of the `didkit::jwe::JweDecryptError` message. Input that fails before
+/// decryption (a JWE or JWK that is not valid JSON, or a non-UTF-8 `decryptJwe` cleartext) is
+/// reported as `JWE_MALFORMED`.
+fn jwe_decrypt_rejection(err: Error) -> JsValue {
+    let code = match &err {
+        Error::JweDecrypt(JweDecryptError::NoMatchingRecipient) => "JWE_NO_MATCHING_RECIPIENT",
+        Error::JweDecrypt(JweDecryptError::ContentAuthFailed) => "JWE_CONTENT_AUTH_FAILED",
+        _ => "JWE_MALFORMED",
+    };
+    let rejection = js_sys::Error::new(&err.to_string());
+    rejection.set_name("JweDecryptError");
+    // `code` is a fresh own data property on a new object, so this cannot fail.
+    let _ = js_sys::Reflect::set(
+        &rejection,
+        &JsValue::from_str("code"),
+        &JsValue::from_str(code),
+    );
+    rejection.into()
+}
+
 async fn decrypt_jwe(jwe: String, jwks: Vec<String>) -> Result<String, Error> {
     let jwe: JWE = serde_json::from_str(&jwe)?;
     let jwks: Vec<JWK> = jwks
         .iter()
-        .map(|jwk| serde_json::from_str(jwk).unwrap())
-        .collect();
+        .map(|jwk| serde_json::from_str(jwk))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    if let Some(value) = jwe
-        .decrypt(&jwks)
-        .map(|cleartext| String::from_utf8(cleartext).unwrap())
-    {
-        return Ok(value);
-    }
+    let cleartext = jwe.decrypt(&jwks)?;
+    let text = String::from_utf8(cleartext).map_err(|e| e.utf8_error())?;
 
-    Ok(String::from(""))
+    Ok(text)
 }
 
 #[wasm_bindgen]
 #[allow(non_snake_case)]
 pub fn decryptJwe(jwe: String, jwks: Vec<String>) -> Promise {
-    map_async_jsvalue(decrypt_jwe(jwe, jwks))
+    future_to_promise(async {
+        match decrypt_jwe(jwe, jwks).await {
+            Ok(text) => Ok(text.into()),
+            Err(err) => Err(jwe_decrypt_rejection(err)),
+        }
+    })
 }
 
 async fn create_dag_jwe(cleartext: JsValue, recipients: Vec<String>) -> Result<String, Error> {
-    let jwe = JWE::encrypt(
-        prepare_cleartext(&cleartext, None)
-            .await
-            .unwrap()
-            .as_slice(),
-        &recipients,
-    )
-    .await?;
+    let prepared = prepare_cleartext(&cleartext, None)
+        .await
+        .map_err(|_| Error::JweDecrypt(JweDecryptError::Malformed("failed to encode DAG-CBOR cleartext")))?;
+    let jwe = JWE::encrypt(prepared.as_slice(), &recipients).await?;
     let jwe_json = serde_json::to_string(&jwe)?;
 
     Ok(jwe_json)
@@ -248,21 +347,72 @@ pub fn createDagJwe(cleartext: JsValue, recipients: Vec<String>) -> Promise {
     map_async_jsvalue(create_dag_jwe(cleartext, recipients))
 }
 
+async fn create_dag_jwe_exact(cleartext: JsValue, recipients: Vec<String>) -> Result<String, Error> {
+    let prepared = prepare_cleartext(&cleartext, None)
+        .await
+        .map_err(|_| Error::JweDecrypt(JweDecryptError::Malformed("failed to encode DAG-CBOR cleartext")))?;
+    let jwe = JWE::encrypt_exact(prepared.as_slice(), &recipients).await?;
+    let jwe_json = serde_json::to_string(&jwe)?;
+
+    Ok(jwe_json)
+}
+
+#[wasm_bindgen]
+#[allow(non_snake_case)]
+pub fn createDagJweExact(cleartext: JsValue, recipients: Vec<String>) -> Promise {
+    map_async_jsvalue(create_dag_jwe_exact(cleartext, recipients))
+}
+
+async fn create_dag_jwe_for_keys(
+    cleartext: JsValue,
+    recipient_keys_json: String,
+    recipient_dids: Vec<String>,
+    exact: bool,
+) -> Result<String, Error> {
+    let recipient_keys: Vec<RecipientKey> = serde_json::from_str(&recipient_keys_json)?;
+    let prepared = prepare_cleartext(&cleartext, None)
+        .await
+        .map_err(|_| Error::JweDecrypt(JweDecryptError::Malformed("failed to encode DAG-CBOR cleartext")))?;
+    let jwe = JWE::encrypt_to_keys_and_dids(
+        prepared.as_slice(),
+        &recipient_keys,
+        &recipient_dids,
+        exact,
+    )
+    .await?;
+    let jwe_json = serde_json::to_string(&jwe)?;
+
+    Ok(jwe_json)
+}
+
+#[wasm_bindgen]
+#[allow(non_snake_case)]
+pub fn createDagJweForKeys(
+    cleartext: JsValue,
+    recipient_keys_json: String,
+    recipient_dids: Vec<String>,
+    exact: bool,
+) -> Promise {
+    map_async_jsvalue(create_dag_jwe_for_keys(
+        cleartext,
+        recipient_keys_json,
+        recipient_dids,
+        exact,
+    ))
+}
+
 async fn decrypt_dag_jwe(jwe: String, jwks: Vec<String>) -> Result<JsValue, Error> {
     let jwe: JWE = serde_json::from_str(&jwe)?;
     let jwks: Vec<JWK> = jwks
         .iter()
-        .map(|jwk| serde_json::from_str(jwk).unwrap())
-        .collect();
+        .map(|jwk| serde_json::from_str(jwk))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    if let Some(value) = jwe
-        .decrypt(&jwks)
-        .map(|cleartext| decode_cleartext(cleartext.as_slice()).unwrap())
-    {
-        return Ok(value);
-    }
+    let cleartext = jwe.decrypt(&jwks)?;
+    let value = decode_cleartext(cleartext.as_slice())
+        .map_err(|_| Error::JweDecrypt(JweDecryptError::Malformed("invalid DAG-CBOR cleartext")))?;
 
-    Ok(JsValue::from_str(""))
+    Ok(value)
 }
 
 #[wasm_bindgen]
@@ -271,7 +421,7 @@ pub fn decryptDagJwe(jwe: String, jwks: Vec<String>) -> Promise {
     future_to_promise(async {
         match decrypt_dag_jwe(jwe, jwks).await {
             Ok(value) => Ok(value),
-            Err(err) => Err(err.to_string().into()),
+            Err(err) => Err(jwe_decrypt_rejection(err)),
         }
     })
 }
